@@ -7,14 +7,12 @@ env:
   SUB_VERSION: '118'
   KERNEL_NAME: 'android15-8-g29d86c5fc9dd-abogki428889875-4k'
   CCACHE_KEY: ccache-ecsv4-6.6.118
-  # APatch / KernelPatch 版本（留作兜底；构建时会尝试自动取最新 tag）
-  KPATCH_VERSION: '0.14.0'
 
 on:
   workflow_dispatch:
     inputs:
       ksu_type:
-        description: 'Root方案(BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/APatch(KernelPatch)/无内置KSU,默认BakaSU)'
+        description: 'Root方案(BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/FinaSU/无内置KSU,默认BakaSU)'
         required: true
         type: choice
         default: 'bakasu'
@@ -23,7 +21,7 @@ on:
           - 'sukisu'
           - 'ksunext'
           - 'ksu'
-          - 'apatch'
+          - 'finasu'
           - 'none'
       susfs_enable:
         description: '是否开启susfs(用于增强隐藏环境挂载功能; 可能轻微增加耗电，上游更新导致不稳定时或不需要可关闭)'
@@ -286,16 +284,22 @@ jobs:
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
             sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" kernel/Kbuild
-          elif [[ ${{ github.event.inputs.ksu_type }} == "apatch" ]]; then
-            echo "已选择 APatch(KernelPatch) 方案：内核源码保持纯净，不注入任何 KSU，构建完成后用 kptools + kpimg 直接修补 Image..."
-            echo "KSUVER=0" >> $GITHUB_ENV
-            echo "ksuver=0" >> $GITHUB_OUTPUT
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            echo "正在配置 FinaSU (LyraVoid/FinaSU) ..."
+            rm -rf ./FinaSU
+            git clone --depth=1 https://github.com/LyraVoid/FinaSU FinaSU
+            sh ./FinaSU/kernel/setup.sh --dir "$(pwd)/FinaSU"
+            FINASU_VER=$(curl -sL "https://api.github.com/repos/LyraVoid/FinaSU/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1 | sed 's/^v//')
+            if [[ -z "$FINASU_VER" ]]; then FINASU_VER=$(git -C ./FinaSU rev-list --count HEAD); fi
+            echo "FinaSU 版本：$FINASU_VER"
+            echo "KSUVER=$FINASU_VER" >> $GITHUB_ENV
+            echo "ksuver=$FINASU_VER" >> $GITHUB_OUTPUT
           else
             echo "已选择无内置KernelSU模式，跳过KernelSU配置..."
           fi
 
       - name: 应用 KernelSU & SUSFS 补丁
-        if: inputs.susfs_enable && inputs.ksu_type != 'apatch'
+        if: inputs.susfs_enable
         run: |
           cd kernel_workspace
           if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
@@ -348,7 +352,7 @@ jobs:
           patch -p1 -F 3 < lz4kd.patch || true
           
       - name: 添加SUSFS 配置项
-        if: inputs.susfs_enable && inputs.ksu_type != 'apatch'
+        if: inputs.susfs_enable
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -370,15 +374,19 @@ jobs:
       - name: 添加 KSU & 其他配置项
         run: |
           cd kernel_workspace
-          if [[ ${{ github.event.inputs.ksu_type }} != "apatch" ]]; then
-            echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
-            if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
-              echo "CONFIG_KSU_SUSFS=n" >> ./common/arch/arm64/configs/gki_defconfig
-            fi
-          else
-            # APatch(KernelPatch) 依赖完整符号表来定位内核函数
-            echo "CONFIG_KALLSYMS=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
+          if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
+            echo "CONFIG_KSU_SUSFS=n" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
+          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            echo "正在添加 FinaSU 必需的内核配置项..."
+            # FinaSU 的硬依赖（Tracepoint 后端与保留的 kprobe 功能都要它）
+            echo "CONFIG_KPROBES=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KALLSYMS_ALL=y" >> ./common/arch/arm64/configs/gki_defconfig
+            # 驱动依赖 ext4_unregister_sysfs
+            echo "CONFIG_EXT4_FS=y" >> ./common/arch/arm64/configs/gki_defconfig
+            # preinit runner 需要安装 uapi 头
+            echo "CONFIG_HEADERS_INSTALL=y" >> ./common/arch/arm64/configs/gki_defconfig
           fi
           #添加对 Mountify (backslashxx/mountify) 模块的支持
           echo "CONFIG_TMPFS_XATTR=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -395,7 +403,10 @@ jobs:
           #禁用 defconfig 检查
           sed -i 's/check_defconfig//' ./common/build.config.gki
           #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
-          echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          #（FinaSU 的 preinit runner 需要 uapi 头，故 finasu 方案下不能关闭）
+          if [[ ${{ github.event.inputs.ksu_type }} != "finasu" ]]; then
+            echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
           # 应用 CVE_2026_43499 修复补丁
           cd common
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/cve-2026-43499-rtmutex-6.6.patch
@@ -641,8 +652,12 @@ jobs:
           sudo rm -rf /usr/local/lib/android &
           sudo rm -rf /opt/ghc &
           sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          EXTRA_MAKE_ARGS=""
+          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            EXTRA_MAKE_ARGS="KSU_REQUIRE_PREINIT=1"
+          fi
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig &&
-          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image $EXTRA_MAKE_ARGS
           
           # 编译后时间劫持二次校验
           echo "--- 编译后环境时间: $(LD_PRELOAD=$PRELOAD_LIBS date) ---"
@@ -661,35 +676,17 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
          
-      - name: 应用KPM并修补内核 / APatch(KernelPatch) 打补丁
-        if: inputs.kpm_enable || inputs.ksu_type == 'apatch'
+      - name: 应用KPM并修补内核
+        if: inputs.kpm_enable
         run: |
+          echo "正在应用KP-N并修补内核..."
           cd kernel_workspace/common/out/arch/arm64/boot
-          if [[ ${{ github.event.inputs.ksu_type }} == "apatch" || "${{ github.event.inputs.kpm_enable }}" == "true" ]]; then
-            if [[ ${{ github.event.inputs.ksu_type }} == "apatch" ]]; then
-              echo "正在用 KernelPatch(kptools + kpimg) 修补 Image，生成 APatch 可用内核..."
-              KPATCH_VERSION="${{ env.KPATCH_VERSION }}"
-              LATEST_TAG=$(curl -sL "https://api.github.com/repos/bmax121/KernelPatch/releases?per_page=1" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
-              if [[ -n "$LATEST_TAG" ]]; then KPATCH_VERSION="$LATEST_TAG"; fi
-              echo "使用 KernelPatch 版本：$KPATCH_VERSION"
-              echo "KPATCH_VERSION=$KPATCH_VERSION" >> $GITHUB_ENV
-              echo "KSUVER=$KPATCH_VERSION" >> $GITHUB_ENV
-              wget -q "https://github.com/bmax121/KernelPatch/releases/download/$KPATCH_VERSION/kptools-linux" -O kptools-linux
-              wget -q "https://github.com/bmax121/KernelPatch/releases/download/$KPATCH_VERSION/kpimg-linux" -O kpimg-linux
-            else
-              echo "正在应用KP-N并修补内核..."
-              wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux
-              wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux
-            fi
-            chmod +x ./kptools-linux
-            ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage
-            rm -f Image
-            mv oImage Image
-            echo "修补完成，当前 Image 信息："
-            ./kptools-linux -i ./Image || true
-          else
-            echo "未启用 KPM 且未选择 APatch，跳过修补步骤。"
-          fi
+          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux
+          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux
+          chmod +x ./kptools-linux
+          ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage
+          rm -f Image
+          mv oImage Image
           
       - name: 克隆 AnyKernel3 并打包
         id: create_zip
@@ -711,8 +708,8 @@ jobs:
             KSU_TYPENAME="KSUNext"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             KSU_TYPENAME="KSU"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "apatch" ]]; then
-            KSU_TYPENAME="APatch"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            KSU_TYPENAME="FinaSU"
           else
             KSU_TYPENAME="none"
           fi
@@ -746,7 +743,6 @@ jobs:
           echo "Kernel Ver: $FULL_VERSION" >> ./ak3.log
           echo "KSU Branch: ${KSU_TYPENAME}" >> ./ak3.log
           echo "KSU Ver: ${KSUVER}" >> ./ak3.log
-          echo "KernelPatch Ver: ${{ env.KPATCH_VERSION }}" >> ./ak3.log
           echo "susfs: ${{ github.event.inputs.susfs_enable }}" >> ./ak3.log
           echo "KPM: ${{ github.event.inputs.kpm_enable }}" >> ./ak3.log
           echo "LZ4: ${{ github.event.inputs.lz4_enable }}" >> ./ak3.log
@@ -814,8 +810,8 @@ jobs:
             KSU_TYPENAME="KernelSU Next"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             KSU_TYPENAME="KSU"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "apatch" ]]; then
-            KSU_TYPENAME="APatch"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            KSU_TYPENAME="FinaSU"
           else
             KSU_TYPENAME="无内置KSU"
           fi
@@ -846,7 +842,7 @@ jobs:
           - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
           - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
           - KSU原版管理器下载：[KernelSU](https://github.com/tiann/KernelSU/releases)
-          - APatch管理器下载：[APatch](https://github.com/bmax121/APatch/releases)（KernelPatch 版本：${{ env.KPATCH_VERSION }}）
+          - FinaSU管理器下载：[FinaSU](https://github.com/LyraVoid/FinaSU/releases)（Built-In 内核必须搭配 FinaSU 管理器，其它管理器签名不匹配）
           
           ### ⏫️ 更新内容：
           - 更新${{ env.KSU_TYPENAME }}至最新版本（${{ needs.build.outputs.ksuver }}）
