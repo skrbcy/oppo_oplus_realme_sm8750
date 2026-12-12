@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       ksu_type:
-        description: 'Root方案(BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/FinaSU/无内置KSU,默认BakaSU)'
+        description: 'Root方案(BakaSU/SukiSU Ultra/SukiSU-Nova/KernelSU Next/KSU(原版)/FinaSU/无内置KSU,默认BakaSU)'
         required: true
         type: choice
         default: 'bakasu'
@@ -22,6 +22,7 @@ on:
           - 'ksunext'
           - 'ksu'
           - 'finasu'
+          - 'sukisunova'
           - 'none'
       susfs_enable:
         description: '是否开启susfs(用于增强隐藏环境挂载功能; 可能轻微增加耗电，上游更新导致不稳定时或不需要可关闭)'
@@ -284,6 +285,17 @@ jobs:
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
             sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" kernel/Kbuild
+          elif [[ ${{ github.event.inputs.ksu_type }} == "sukisunova" ]]; then
+            echo "正在配置 SukiSU-Nova (SukiSU-Nova/SukiSU-Nova) ..."
+            rm -rf ./KernelSU
+            # 全量克隆（不用 --depth=1），否则 Kbuild 的 rev-list --count 拿不到真实提交数，版本号会退化成兜底值
+            git clone https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+            # 直接跑上游 setup.sh：KernelSU 目录已存在，它会跳过脚本里的私有 Gitea 克隆源，只做软链 + Makefile/Kconfig 注入
+            sh ./KernelSU/kernel/setup.sh main
+            NOVA_VER=$(expr $(git -C ./KernelSU rev-list --count HEAD 2>/dev/null || echo 0) + 30996)
+            echo "SukiSU-Nova 版本号：$NOVA_VER"
+            echo "KSUVER=$NOVA_VER" >> $GITHUB_ENV
+            echo "ksuver=$NOVA_VER" >> $GITHUB_OUTPUT
           elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
             echo "正在配置 FinaSU (LyraVoid/FinaSU) ..."
             rm -rf ./FinaSU
@@ -710,6 +722,8 @@ jobs:
             KSU_TYPENAME="KSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
             KSU_TYPENAME="FinaSU"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "sukisunova" ]]; then
+            KSU_TYPENAME="SukiSUNova"
           else
             KSU_TYPENAME="none"
           fi
@@ -812,6 +826,8 @@ jobs:
             KSU_TYPENAME="KSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
             KSU_TYPENAME="FinaSU"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "sukisunova" ]]; then
+            KSU_TYPENAME="SukiSU-Nova"
           else
             KSU_TYPENAME="无内置KSU"
           fi
@@ -842,6 +858,7 @@ jobs:
           - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
           - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
           - KSU原版管理器下载：[KernelSU](https://github.com/tiann/KernelSU/releases)
+          - SukiSU-Nova管理器下载：[SukiSU-Nova](https://github.com/SukiSU-Nova/SukiSU-Nova/releases)（包名 com.sukisu.nova，管理器签名已固定在源码内，只能用这个管理器）
           - FinaSU管理器下载：[FinaSU](https://github.com/LyraVoid/FinaSU/releases)（Built-In 内核必须搭配 FinaSU 管理器，其它管理器签名不匹配）
           
           ### ⏫️ 更新内容：
